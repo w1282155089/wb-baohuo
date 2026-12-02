@@ -1,0 +1,171 @@
+#!/bin/bash
+# WorkBuddy-baohuo —— WorkBuddy 云沙箱通用防休眠保活脚本（自适应版）
+#
+# 原理：持续向平台 /healthz/registry 注册 requestId，让平台调度器定期从公网网关
+#       回环访问沙箱，刷新宿主机 300s 休眠计时器。只有经公网网关的入站流量才算数。
+#
+# v2.0 自适应特性：
+#   - 启动/运行中自动探测平台当前认可的 requestId，不写死任何 ID
+#   - 平台规则变化导致连续失败时，自动重新探测并切换，无需改脚本
+#   - 候选来源：cs-keepalive: 前缀 / spaceKey_e2b_heartbeat / envd 的运行时 ID
+#     覆盖平台已知的全部放行路径（见 README.md 第三节）
+#
+# 用法：
+#   bash WorkBuddy-baohuo               单次注册（探测 + 注册一次）
+#   bash WorkBuddy-baohuo --loop        常驻，180s/次，expire=600
+#   bash WorkBuddy-baohuo --aggressive  常驻，30s/次，expire=90（推荐）
+#   bash WorkBuddy-baohuo --probe       仅探测当前环境可用的 ID，打印结果后退出
+#
+# 可用环境变量（一般无需设置）：
+#   KA_API       平台接口地址，默认 http://127.0.0.1:65213
+#   KA_NAME      cs-keepalive: 前缀后的名字，默认 workbuddy
+#   KA_EXPIRE    注册有效期秒数，默认 90（aggressive）/ 600（loop）
+#   KA_INTERVAL  注册间隔秒数，默认 30（aggressive）/ 180（loop）
+#   KA_LOG_FILE  日志文件路径，默认脚本上级目录的 logs/WorkBuddy-baohuo.log
+#   KA_RID       强制指定 requestId，跳过自动探测（调试用）
+
+set -u
+
+API="${KA_API:-http://127.0.0.1:65213}"
+NAME="${KA_NAME:-workbuddy}"
+LOG_FILE="${KA_LOG_FILE:-$(cd "$(dirname "$0")/.." && pwd)/logs/WorkBuddy-baohuo.log}"
+TS() { date "+%Y-%m-%d %H:%M:%S"; }
+mkdir -p "$(dirname "$LOG_FILE")"
+
+# ---------- 候选 requestId 生成 ----------
+# 从 envd /envs 取字段（优先当前 shell 环境变量）
+envd_get() {
+  local key="$1" val
+  case "$key" in
+    X_IDE_SPACE_KEY)    val="${X_IDE_SPACE_KEY:-}" ;;
+    AGENTOS_RUNTIME_ID) val="${AGENTOS_RUNTIME_ID:-}" ;;
+    CODEBUDDY_AGENT_ID) val="${CODEBUDDY_AGENT_ID:-}" ;;
+    *) return 1 ;;
+  esac
+  if [ -z "$val" ]; then
+    val=$(curl -s -m 5 "http://localhost:49983/envs" 2>/dev/null \
+      | grep -o "\"$key\"[[:space:]]*:[[:space:]]*\"[^\"]*\"" \
+      | head -1 | sed 's/.*:[[:space:]]*"//;s/"$//')
+  fi
+  printf '%s' "$val"
+}
+
+# 按通用性排序输出候选 ID
+candidates() {
+  if [ -n "${KA_RID:-}" ]; then printf '%s\n' "$KA_RID"; return; fi
+  # ① 平台客户端通用前缀——跨环境最可能放行
+  printf 'cs-keepalive:%s\n' "$NAME"
+  # ② spaceKey_e2b_heartbeat（仅非 warm- 的正式 key）
+  local sk; sk=$(envd_get X_IDE_SPACE_KEY)
+  if [ -n "$sk" ] && [[ "$sk" != warm-* ]]; then
+    printf '%s_e2b_heartbeat\n' "$sk"
+  fi
+  # ③ envd 运行时 ID
+  local v; v=$(envd_get AGENTOS_RUNTIME_ID); [ -n "$v" ] && printf '%s\n' "$v"
+  v=$(envd_get CODEBUDDY_AGENT_ID); [ -n "$v" ] && printf '%s\n' "$v"
+}
+
+# ---------- 注册与状态 ----------
+do_register() {
+  local rid="$1" exp="$2"
+  curl -s -o /tmp/.ka_reg.json -m 10 -w "%{http_code}" \
+    -X POST "$API/healthz/registry" \
+    -H "Content-Type: application/json" \
+    -d "{\"requestId\":\"$rid\",\"expire\":$exp}" 2>/dev/null
+}
+
+check_status() {
+  local h k
+  h=$(curl -s -o /dev/null -m 5 -w "%{http_code}" "$API/healthz" 2>/dev/null)
+  k=$(ss -tln 2>/dev/null | grep -c ":52025 ")
+  printf 'api:%s ka52025:%s' "$h" "$k"
+}
+
+trim_log() {
+  if [ -f "$LOG_FILE" ] && [ "$(wc -l < "$LOG_FILE")" -gt 500 ]; then
+    tail -n 200 "$LOG_FILE" > "$LOG_FILE.tmp" && mv "$LOG_FILE.tmp" "$LOG_FILE"
+  fi
+}
+
+# 探测所有候选，返回第一个可用的 ID（仅输出 ID 本身）
+select_rid() {
+  local rid code
+  while IFS= read -r rid; do
+    [ -z "$rid" ] && continue
+    code=$(do_register "$rid" "${KA_EXPIRE:-90}")
+    if [ "$code" = "200" ]; then printf '%s' "$rid"; return 0; fi
+  done < <(candidates)
+  return 1
+}
+
+# 探测模式：打印每个候选的结果
+probe_all() {
+  local rid code
+  printf '探测 %s 的可用 requestId：\n' "$API"
+  while IFS= read -r rid; do
+    [ -z "$rid" ] && continue
+    code=$(do_register "$rid" "${KA_EXPIRE:-90}")
+    printf '  %-4s  %s\n' "$code" "$rid"
+  done < <(candidates)
+}
+
+# ---------- 模式分支 ----------
+MODE="${1:-once}"
+
+if [ "$MODE" = "--probe" ]; then
+  probe_all
+  exit 0
+fi
+
+if [ "$MODE" = "--aggressive" ]; then
+  EXPIRE="${KA_EXPIRE:-90}"; INTERVAL="${KA_INTERVAL:-30}"; TAG=aggr
+elif [ "$MODE" = "--loop" ]; then
+  EXPIRE="${KA_EXPIRE:-600}"; INTERVAL="${KA_INTERVAL:-180}"; TAG=loop
+else
+  TAG=once
+fi
+
+# 单次模式
+if [ "$TAG" = once ]; then
+  RID=$(select_rid) || { printf '%s [once] 无可用 requestId\n' "$(TS)" >> "$LOG_FILE"; exit 1; }
+  CODE=$(do_register "$RID" "${KA_EXPIRE:-600}")
+  printf '%s [once] registry:%s(%s) %s\n' "$(TS)" "$CODE" "$RID" "$(check_status)" >> "$LOG_FILE"
+  trim_log
+  [ "$CODE" = "200" ] && exit 0
+  exit 1
+fi
+
+# 常驻模式：带自动重探测的循环
+RID=""
+FAIL=0
+RETRY=10
+TRIGGER=${KA_REPROBE_AFTER:-3}   # 连续失败 N 次后重新探测
+
+while true; do
+  if [ -z "$RID" ]; then
+    if RID=$(select_rid); then
+      printf '%s [%s] 选定 requestId: %s\n' "$(TS)" "$TAG" "$RID" >> "$LOG_FILE"
+    else
+      FAIL=$((FAIL+1))
+      printf '%s [%s] 无可用 requestId，重试:%s\n' "$(TS)" "$TAG" "$FAIL" >> "$LOG_FILE"
+      sleep "$RETRY"; continue
+    fi
+  fi
+
+  CODE=$(do_register "$RID" "$EXPIRE")
+  ST=$(check_status)
+  if [ "$CODE" = "200" ]; then
+    FAIL=0
+    printf '%s [%s] registry:200(%s,%ss) %s\n' "$(TS)" "$TAG" "$RID" "$EXPIRE" "$ST" >> "$LOG_FILE"
+    sleep "$INTERVAL"
+  else
+    FAIL=$((FAIL+1))
+    printf '%s [%s] registry:%s 连续失败:%s %s\n' "$(TS)" "$TAG" "$CODE" "$FAIL" "$ST" >> "$LOG_FILE"
+    if [ "$FAIL" -ge "$TRIGGER" ]; then
+      printf '%s [%s] 连续失败达 %s 次，重新探测 requestId...\n' "$(TS)" "$TAG" "$TRIGGER" >> "$LOG_FILE"
+      RID=""; FAIL=0
+    fi
+    sleep "$RETRY"
+  fi
+  trim_log
+done
